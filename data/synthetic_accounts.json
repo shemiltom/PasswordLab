@@ -1,0 +1,62 @@
+[
+  {
+    "username": "acct_01_numeric",
+    "password": "123456",
+    "department": "Legacy Portal"
+  },
+  {
+    "username": "acct_02_kbdwalk",
+    "password": "qwerty",
+    "department": "Helpdesk"
+  },
+  {
+    "username": "acct_03_dictword",
+    "password": "welcome",
+    "department": "Onboarding"
+  },
+  {
+    "username": "acct_04_dictword",
+    "password": "sunshine",
+    "department": "Marketing"
+  },
+  {
+    "username": "acct_05_suffix",
+    "password": "password123",
+    "department": "Operations"
+  },
+  {
+    "username": "acct_06_short",
+    "password": "c1a",
+    "department": "Lab Service"
+  },
+  {
+    "username": "acct_07_mangled",
+    "password": "P@ssw0rd2026",
+    "department": "Finance"
+  },
+  {
+    "username": "acct_08_seasonal",
+    "password": "Summer2026!",
+    "department": "HR"
+  },
+  {
+    "username": "acct_09_complex",
+    "password": "Tr0ub4dor&3",
+    "department": "Engineering"
+  },
+  {
+    "username": "acct_10_passphrase",
+    "password": "correct-horse-battery-staple",
+    "department": "Security"
+  },
+  {
+    "username": "acct_11_passphrase",
+    "password": "velvet-harbor-compass-84",
+    "department": "Executive"
+  },
+  {
+    "username": "acct_12_random",
+    "password": "k9#Vm2!qL8xP$4nR",
+    "department": "Vault Admin"
+  }
+]
