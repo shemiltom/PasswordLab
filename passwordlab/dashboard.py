@@ -3,6 +3,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
@@ -38,6 +39,21 @@ from passwordlab.graph import build_graph
 from passwordlab.storage import list_offline_benchmarks, list_online_experiments
 
 st.set_page_config(page_title="PasswordLab — John/Hashcat + Red/Blue Lab", layout="wide")
+
+def _normalize_engine(engine_name: str) -> str:
+    low = str(engine_name or "").lower()
+    if "john" in low:
+        return "John the Ripper"
+    if "hashcat" in low:
+        return "Hashcat"
+    return "Python Engine"
+
+
+ENGINE_COLOR_SCALE = alt.Scale(
+    domain=["John the Ripper", "Hashcat", "Python Engine"],
+    range=["#38bdf8", "#f97316", "#a855f7"],
+)
+
 st.title("PasswordLab — Cryptographic Defence & Attack Simulation Lab")
 st.caption(
     "FastAPI + LangGraph + Streamlit • Native John the Ripper & Hashcat Orchestration • "
@@ -155,6 +171,57 @@ with tabs[0]:
             st.code(data["command_executed"], language="bash")
 
             forensics = data.get("forensics", {})
+            cracked_n = int(data.get("cracked_count", 0))
+            total_n = int(data.get("total_hashes", 0))
+            uncracked_n = max(total_n - cracked_n, 0)
+
+            ch1, ch2 = st.columns(2)
+            with ch1:
+                st.markdown("**Cracked vs. Uncracked Ratio (Pie Chart)**")
+                pie_df = pd.DataFrame(
+                    [
+                        {"Status": "Cracked", "Count": cracked_n},
+                        {"Status": "Uncracked", "Count": uncracked_n},
+                    ]
+                )
+                pie_chart = (
+                    alt.Chart(pie_df)
+                    .mark_arc(innerRadius=45)
+                    .encode(
+                        theta=alt.Theta("Count:Q"),
+                        color=alt.Color(
+                            "Status:N",
+                            scale=alt.Scale(domain=["Cracked", "Uncracked"], range=["#ef4444", "#22c55e"]),
+                        ),
+                        tooltip=["Status:N", "Count:Q"],
+                    )
+                    .properties(height=260)
+                )
+                st.altair_chart(pie_chart, use_container_width=True)
+
+            with ch2:
+                if forensics.get("records"):
+                    rec_df = pd.DataFrame(forensics["records"])
+                    if "pattern" in rec_df.columns and "cracked" in rec_df.columns:
+                        st.markdown("**Accounts by Pattern & Crack Status (Bar Graph)**")
+                        rec_df["Status"] = rec_df["cracked"].map(lambda x: "Cracked" if x else "Uncracked")
+                        pat_counts = rec_df.groupby(["pattern", "Status"]).size().reset_index(name="Accounts")
+                        pat_chart = (
+                            alt.Chart(pat_counts)
+                            .mark_bar()
+                            .encode(
+                                x=alt.X("pattern:N", title="Password Pattern", axis=alt.Axis(labelAngle=-25)),
+                                y=alt.Y("Accounts:Q", title="Account Count"),
+                                color=alt.Color(
+                                    "Status:N",
+                                    scale=alt.Scale(domain=["Cracked", "Uncracked"], range=["#ef4444", "#22c55e"]),
+                                ),
+                                tooltip=["pattern:N", "Status:N", "Accounts:Q"],
+                            )
+                            .properties(height=260)
+                        )
+                        st.altair_chart(pat_chart, use_container_width=True)
+
             if forensics.get("records"):
                 st.subheader("Forensic Credential Correlation")
                 st.dataframe(pd.DataFrame(forensics["records"]), width="stretch")
@@ -342,12 +409,182 @@ with tabs[4]:
     off_rows = list_offline_benchmarks(limit=50)
     if off_rows:
         df_off = pd.DataFrame(off_rows)
-        st.dataframe(df_off, width="stretch")
+        df_off["engine_group"] = df_off["engine"].apply(_normalize_engine)
+
+        available_engines = sorted(df_off["engine_group"].unique().tolist())
+        selected_engines = st.multiselect(
+            "Filter Engines (John the Ripper, Hashcat, Python Engine)",
+            options=available_engines,
+            default=available_engines,
+        )
+        df_view = df_off[df_off["engine_group"].isin(selected_engines)].copy() if selected_engines else df_off.copy()
+
+        st.dataframe(df_view.drop(columns=["engine_group"]), width="stretch")
+
+        if not df_view.empty:
+            st.subheader("John the Ripper, Hashcat & Python Engine — Graph & Pie Chart Details")
+
+            total_runs = len(df_view)
+            tot_cracked = int(df_view["cracked_count"].sum())
+            tot_hashes = int(df_view["total_hashes"].sum())
+            tot_uncracked = max(tot_hashes - tot_cracked, 0)
+            overall_crack_pct = round((tot_cracked / tot_hashes) * 100, 1) if tot_hashes else 0.0
+            overall_uncracked_pct = round(100.0 - overall_crack_pct, 1) if tot_hashes else 0.0
+            peak_row = df_view.loc[df_view["hashes_per_sec"].idxmax()]
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Total Logged Runs", f"{total_runs}")
+            k2.metric("Total Hashes Tested", f"{tot_hashes}")
+            k3.metric("Overall Cracked", f"{tot_cracked} / {tot_hashes} ({overall_crack_pct}%)")
+            k4.metric("Peak Throughput", f"{float(peak_row['hashes_per_sec']):,.1f} H/s", delta=str(peak_row["engine_group"]))
+
+            # Per-Engine Summary Details Table
+            eng_summary = (
+                df_view.groupby("engine_group", as_index=False)
+                .agg(
+                    Runs=("id", "count"),
+                    Total_Hashes=("total_hashes", "sum"),
+                    Total_Cracked=("cracked_count", "sum"),
+                    Avg_Crack_Rate_Pct=("crack_rate_pct", "mean"),
+                    Avg_Throughput_Hs=("hashes_per_sec", "mean"),
+                    Peak_Throughput_Hs=("hashes_per_sec", "max"),
+                )
+            )
+            eng_summary["Run_Share_Pct"] = (eng_summary["Runs"] / total_runs * 100).round(1)
+            eng_summary["Avg_Crack_Rate_Pct"] = eng_summary["Avg_Crack_Rate_Pct"].round(2)
+            eng_summary["Avg_Throughput_Hs"] = eng_summary["Avg_Throughput_Hs"].round(1)
+            eng_summary["Peak_Throughput_Hs"] = eng_summary["Peak_Throughput_Hs"].round(1)
+            eng_summary = eng_summary.rename(
+                columns={
+                    "engine_group": "Engine",
+                    "Run_Share_Pct": "Run Share (%)",
+                    "Total_Hashes": "Total Hashes",
+                    "Total_Cracked": "Total Cracked",
+                    "Avg_Crack_Rate_Pct": "Avg Crack Rate (%)",
+                    "Avg_Throughput_Hs": "Avg Throughput (H/s)",
+                    "Peak_Throughput_Hs": "Peak Throughput (H/s)",
+                }
+            )[
+                [
+                    "Engine",
+                    "Runs",
+                    "Run Share (%)",
+                    "Total Hashes",
+                    "Total Cracked",
+                    "Avg Crack Rate (%)",
+                    "Avg Throughput (H/s)",
+                    "Peak Throughput (H/s)",
+                ]
+            ]
+
+            st.markdown("**Engine Breakdown Summary (Graph & Pie Chart Data)**")
+            st.dataframe(eng_summary, width="stretch", hide_index=True)
+
+            # Bar Graphs with Direct Value Labels
+            g1, g2 = st.columns(2)
+            with g1:
+                st.markdown("**Throughput (Hashes / Second) by Algorithm & Engine**")
+                tp_df = (
+                    df_view.groupby(["algorithm", "engine_group"], as_index=False)["hashes_per_sec"]
+                    .mean()
+                    .round(1)
+                )
+                tp_df["label_txt"] = tp_df["hashes_per_sec"].map(lambda v: f"{v:,.0f}")
+                tp_base = alt.Chart(tp_df).encode(
+                    x=alt.X("algorithm:N", title="Hash Algorithm", axis=alt.Axis(labelAngle=-25)),
+                    y=alt.Y("hashes_per_sec:Q", title="Avg Throughput (H/s)"),
+                    xOffset="engine_group:N",
+                )
+                tp_bars = tp_base.mark_bar().encode(
+                    color=alt.Color("engine_group:N", title="Engine", scale=ENGINE_COLOR_SCALE),
+                    tooltip=["algorithm:N", "engine_group:N", alt.Tooltip("hashes_per_sec:Q", format=",.1f")],
+                )
+                tp_labels = tp_base.mark_text(dy=-6, size=11, color="#e2e8f0").encode(text="label_txt:N")
+                st.altair_chart((tp_bars + tp_labels).properties(height=320), use_container_width=True)
+
+            with g2:
+                st.markdown("**Crack Rate (%) by Algorithm & Engine**")
+                cr_df = (
+                    df_view.groupby(["algorithm", "engine_group"], as_index=False)["crack_rate_pct"]
+                    .mean()
+                    .round(1)
+                )
+                cr_df["label_txt"] = cr_df["crack_rate_pct"].map(lambda v: f"{v:.1f}%")
+                cr_base = alt.Chart(cr_df).encode(
+                    x=alt.X("algorithm:N", title="Hash Algorithm", axis=alt.Axis(labelAngle=-25)),
+                    y=alt.Y("crack_rate_pct:Q", title="Avg Crack Rate (%)", scale=alt.Scale(domain=[0, 108])),
+                    xOffset="engine_group:N",
+                )
+                cr_bars = cr_base.mark_bar().encode(
+                    color=alt.Color("engine_group:N", title="Engine", scale=ENGINE_COLOR_SCALE),
+                    tooltip=["algorithm:N", "engine_group:N", alt.Tooltip("crack_rate_pct:Q", format=".1f")],
+                )
+                cr_labels = cr_base.mark_text(dy=-6, size=11, color="#e2e8f0").encode(text="label_txt:N")
+                st.altair_chart((cr_bars + cr_labels).properties(height=320), use_container_width=True)
+
+            # Pie Charts with Percentage & Count Slice Labels + Details Captions
+            p1, p2 = st.columns(2)
+            with p1:
+                st.markdown("**Benchmark Runs by Engine (Pie Chart)**")
+                eng_runs = df_view.groupby("engine_group").size().reset_index(name="Runs")
+                eng_runs["Pct"] = (eng_runs["Runs"] / total_runs * 100).round(1)
+                eng_runs["Slice_Label"] = eng_runs.apply(lambda r: f"{int(r['Runs'])} ({r['Pct']}%)", axis=1)
+
+                eng_base = alt.Chart(eng_runs).encode(
+                    theta=alt.Theta("Runs:Q", stack=True),
+                    color=alt.Color("engine_group:N", title="Engine", scale=ENGINE_COLOR_SCALE),
+                )
+                eng_arc = eng_base.mark_arc(innerRadius=45, outerRadius=100).encode(
+                    tooltip=["engine_group:N", "Runs:Q", alt.Tooltip("Pct:Q", title="Share (%)")]
+                )
+                eng_text = eng_base.mark_text(radius=122, size=12, color="#f8fafc").encode(text="Slice_Label:N")
+                st.altair_chart((eng_arc + eng_text).properties(height=290), use_container_width=True)
+
+                eng_detail_parts = [
+                    f"**{r['engine_group']}:** {int(r['Runs'])} run(s) ({r['Pct']}%)"
+                    for _, r in eng_runs.iterrows()
+                ]
+                st.caption(" • ".join(eng_detail_parts))
+
+            with p2:
+                st.markdown("**Overall Cracked vs. Uncracked Hashes (Pie Chart)**")
+                overall_pie_df = pd.DataFrame(
+                    [
+                        {
+                            "Outcome": "Cracked",
+                            "Hashes": tot_cracked,
+                            "Pct": overall_crack_pct,
+                            "Slice_Label": f"{tot_cracked} ({overall_crack_pct}%)",
+                        },
+                        {
+                            "Outcome": "Uncracked",
+                            "Hashes": tot_uncracked,
+                            "Pct": overall_uncracked_pct,
+                            "Slice_Label": f"{tot_uncracked} ({overall_uncracked_pct}%)",
+                        },
+                    ]
+                )
+                pie_base = alt.Chart(overall_pie_df).encode(
+                    theta=alt.Theta("Hashes:Q", stack=True),
+                    color=alt.Color(
+                        "Outcome:N",
+                        scale=alt.Scale(domain=["Cracked", "Uncracked"], range=["#ef4444", "#22c55e"]),
+                    ),
+                )
+                pie_arc = pie_base.mark_arc(innerRadius=45, outerRadius=100).encode(
+                    tooltip=["Outcome:N", "Hashes:Q", alt.Tooltip("Pct:Q", title="Share (%)")]
+                )
+                pie_text = pie_base.mark_text(radius=122, size=12, color="#f8fafc").encode(text="Slice_Label:N")
+                st.altair_chart((pie_arc + pie_text).properties(height=290), use_container_width=True)
+                st.caption(
+                    f"**Cracked:** {tot_cracked} hashes ({overall_crack_pct}%) • "
+                    f"**Uncracked:** {tot_uncracked} hashes ({overall_uncracked_pct}%)"
+                )
 
         c_exp1, c_exp2 = st.columns(2)
         c_exp1.download_button(
             "Download Offline Benchmarks (CSV)",
-            df_off.to_csv(index=False).encode("utf-8"),
+            df_view.drop(columns=["engine_group"]).to_csv(index=False).encode("utf-8"),
             file_name="passwordlab_offline_benchmarks.csv",
             mime="text/csv",
         )
@@ -355,10 +592,28 @@ with tabs[4]:
             "# PasswordLab — CA Findings Export",
             f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
             "",
+            "## 1. Pie Chart Summary — Overall Cracking Outcome",
+            f"- **Total Logged Runs:** {len(df_view)}",
+            f"- **Cracked Hashes:** {int(df_view['cracked_count'].sum())} / {int(df_view['total_hashes'].sum())} ({overall_crack_pct if not df_view.empty else 0.0}%)",
+            f"- **Uncracked Hashes:** {max(int(df_view['total_hashes'].sum()) - int(df_view['cracked_count'].sum()), 0)} / {int(df_view['total_hashes'].sum())} ({overall_uncracked_pct if not df_view.empty else 0.0}%)",
+            "",
+            "## 2. Bar Graph & Engine Summary (John the Ripper, Hashcat & Python Engine)",
+            "| Engine | Runs | Run Share (%) | Total Hashes | Total Cracked | Avg Crack Rate (%) | Avg Throughput (H/s) | Peak Throughput (H/s) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+        if not df_view.empty:
+            for _, er in eng_summary.iterrows():
+                md_lines.append(
+                    f"| {er['Engine']} | {int(er['Runs'])} | {er['Run Share (%)']}% | {int(er['Total Hashes'])} | "
+                    f"{int(er['Total Cracked'])} | {er['Avg Crack Rate (%)']}% | {er['Avg Throughput (H/s)']:,.1f} | {er['Peak Throughput (H/s)']:,.1f} |"
+                )
+        md_lines.extend([
+            "",
+            "## 3. Detailed Benchmark History",
             "| Source | Engine | Mode | Algorithm | Cracked | Throughput (H/s) | RockYou ETA |",
             "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-        ]
-        for r in off_rows[:25]:
+        ])
+        for r in df_view.to_dict(orient="records")[:25]:
             md_lines.append(
                 f"| {r['source']} | {r['engine']} | {r['mode']} | {r['algorithm']} | "
                 f"{r['cracked_count']}/{r['total_hashes']} ({r['crack_rate_pct']}%) | {r['hashes_per_sec']:,.1f} | {r['projected_rockyou_eta']} |"
